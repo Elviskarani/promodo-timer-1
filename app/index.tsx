@@ -3,6 +3,8 @@ import { StyleSheet, View, Platform } from 'react-native';
 import PomodoroTimer from '@/components/PomodoroTimer';
 import * as Notifications from 'expo-notifications';
 import { useEffect } from 'react';
+// import { registerBackgroundTask } from '@/services/BackgroundTimer';
+import AlarmService from '@/services/AlarmService';
 
 // Setup notification channel for Android
 async function setupNotificationChannel() {
@@ -10,15 +12,14 @@ async function setupNotificationChannel() {
     await Notifications.setNotificationChannelAsync('default', {
       name: 'Pomodoro Timer',
       importance: Notifications.AndroidImportance.MAX,
-      vibrationPattern: [0, 250, 250, 250],
+      vibrationPattern: [0, 500, 200, 500, 200, 500],
       lightColor: '#00d4ff',
       sound: 'default',
       enableVibrate: true,
       showBadge: true,
       lockscreenVisibility: Notifications.AndroidNotificationVisibility.PUBLIC,
-      // These help with background notifications
-      bypassDnd: false,
-      description: 'Notifications for Pomodoro timer completion',
+      bypassDnd: true, // Allow notifications even in Do Not Disturb
+      description: 'Notifications for Pomodoro timer completion with alarm',
     });
     
     console.log('✅ Notification channel configured');
@@ -28,7 +29,8 @@ async function setupNotificationChannel() {
 // Configure how notifications behave when app is in foreground
 Notifications.setNotificationHandler({
   handleNotification: async () => ({
-    shouldShowAlert: true,
+    shouldShowBanner: true,
+    shouldShowList: true,
     shouldPlaySound: true,
     shouldSetBadge: true,
   }),
@@ -37,9 +39,13 @@ Notifications.setNotificationHandler({
 export default function Index() {
   useEffect(() => {
     setupNotificationChannel();
-    
-    // Request permissions on mount
     requestPermissions();
+    // registerBackgroundTask(); // Disabled due to deprecation
+    AlarmService.loadAlarmSound();
+    
+    return () => {
+      AlarmService.cleanup();
+    };
   }, []);
 
   const requestPermissions = async () => {

@@ -22,6 +22,8 @@ import TimerDisplay from './TImerDisplay';
 import TimerControls from './TimerControls';
 import ModeSwitcher from './ModeSwitcher';
 import TechDecoration from './TechDecoration';
+import AlarmService from '../services/AlarmService';
+import { handleBackgroundTimerComplete } from '../services/NotificationTimer';
 
 const { width } = Dimensions.get('window');
 
@@ -72,21 +74,45 @@ export default function PomodoroTimer() {
     requestNotificationPermissions();
     loadSettings();
     loadTimerState();
+    // Clear any pending notifications from previous sessions
+    Notifications.cancelAllScheduledNotificationsAsync();
 
     const subscription = AppState.addEventListener('change', handleAppStateChange);
     
-    // FIXED: Don't cancel notifications when tapped, just log
     const notificationSubscription = Notifications.addNotificationResponseReceivedListener(
-      (response) => {
+      async (response) => {
         console.log('✅ Notification tapped:', response);
-        // Don't call cancelScheduledNotifications here!
-        // The timer logic will handle cancellation naturally
+        
+        const data = response.notification.request.content.data;
+        if (data?.playAlarm) {
+          await AlarmService.playAlarm();
+          await handleBackgroundTimerComplete(data.mode, data.sessions);
+          
+          setTimeout(() => {
+            AlarmService.stopAlarm();
+          }, 10000);
+        }
+      }
+    );
+    
+    const notificationReceivedSubscription = Notifications.addNotificationReceivedListener(
+      async (notification) => {
+        const data = notification.request.content.data;
+        if (data?.playAlarm && isActive) {
+          await AlarmService.playAlarm();
+          await handleBackgroundTimerComplete(data.mode, data.sessions);
+          
+          setTimeout(() => {
+            AlarmService.stopAlarm();
+          }, 10000);
+        }
       }
     );
 
     return () => {
       subscription.remove();
       notificationSubscription.remove();
+      notificationReceivedSubscription.remove();
       if (timerIntervalRef.current) {
         clearInterval(timerIntervalRef.current);
       }
@@ -187,7 +213,14 @@ export default function PomodoroTimer() {
   const handleAppStateChange = async (nextAppState: AppStateStatus) => {
     if (appState.current.match(/inactive|background/) && nextAppState === 'active') {
       if (isActive && targetEndTimeRef.current) {
-        updateTimerDisplay();
+        const now = Date.now();
+        const remainingMs = targetEndTimeRef.current - now;
+        
+        if (remainingMs <= 0) {
+          await handleTimerComplete();
+        } else {
+          updateTimerDisplay();
+        }
       }
     }
     appState.current = nextAppState;
@@ -229,6 +262,7 @@ export default function PomodoroTimer() {
             
             await scheduleTimerCompleteNotification(totalSeconds);
           } else {
+            await AsyncStorage.removeItem('timerState');
             setMode(state.mode);
             setSessions(state.sessions);
             const duration = getCurrentModeDuration(state.mode);
@@ -307,68 +341,31 @@ export default function PomodoroTimer() {
   };
 
   const scheduleTimerCompleteNotification = async (durationInSeconds: number) => {
-    // Cancel any existing scheduled notifications first
-    await Notifications.cancelAllScheduledNotificationsAsync();
+    const title = mode === 'work' ? '🎉 Work Session Complete!' : '✨ Break Complete!';
+    const body = mode === 'work' 
+      ? ((sessions + 1) % 4 === 0 ? 'Time for a long break!' : 'Time for a short break!')
+      : 'Ready to get back to work?';
 
-    let title = '';
-    let body = '';
-    
-    if (mode === 'work') {
-      const nextSessions = sessions + 1;
-      title = '🎉 Work Session Complete!';
-      body = nextSessions % 4 === 0 ? 'Time for a long break!' : 'Time for a short break!';
-    } else {
-      title = '✨ Break Complete!';
-      body = 'Ready to get back to work?';
-    }
-
-    // IMPORTANT: Make sure durationInSeconds is at least 1 second
-    const delay = Math.max(1, Math.floor(durationInSeconds));
-
-    try {
-      const scheduledNotification = await Notifications.scheduleNotificationAsync({
-        content: {
-          title,
-          body,
-          sound: 'default',
-          priority: Notifications.AndroidNotificationPriority.MAX,
-          vibrate: [0, 250, 250, 250],
-          data: { mode, sessions },
-          // Add these for better visibility
-          badge: 1,
-          sticky: false,
-        },
-        trigger: {
-          seconds: delay,
-          channelId: 'default',
-        },
-      });
-
-      console.log(`✅ Notification scheduled for ${delay} seconds (${Math.floor(delay / 60)}m ${delay % 60}s) - ID: ${scheduledNotification}`);
-    } catch (error) {
-      console.error('Failed to schedule notification:', error);
-    }
+    await Notifications.scheduleNotificationAsync({
+      content: {
+        title,
+        body,
+        sound: false,
+        data: { playAlarm: true, mode, sessions },
+      },
+      trigger: { seconds: Math.max(1, Math.ceil(durationInSeconds)) },
+    });
   };
 
-  const cancelScheduledNotifications = async () => {
-    await Notifications.cancelAllScheduledNotificationsAsync();
-    console.log('All scheduled notifications cancelled');
-  };
 
-  // 🔧 FIXED: This function now only handles what happens AFTER timer completes
-  // It no longer sends immediate notifications
+
   const handleTimerComplete = async (): Promise<void> => {
-    // Vibrate when timer completes
-    Vibration.vibrate([0, 500, 200, 500]);
+    await AlarmService.playAlarm();
     
-    // Stop the timer
     setIsActive(false);
     targetEndTimeRef.current = null;
-    
-    // Cancel any scheduled notifications (cleanup)
-    await cancelScheduledNotifications();
+    await Notifications.cancelAllScheduledNotificationsAsync();
 
-    // Switch to next mode based on current mode
     if (mode === 'work') {
       const newSessions = sessions + 1;
       setSessions(newSessions);
@@ -381,6 +378,10 @@ export default function PomodoroTimer() {
     } else {
       switchMode('work');
     }
+    
+    setTimeout(() => {
+      AlarmService.stopAlarm();
+    }, 10000);
   };
 
   const switchMode = (newMode: TimerMode): void => {
@@ -408,26 +409,26 @@ export default function PomodoroTimer() {
       targetEndTimeRef.current = Date.now() + (totalSeconds * 1000);
       setIsActive(true);
       
-      // Schedule notification to fire when timer completes
+      await Notifications.cancelAllScheduledNotificationsAsync();
       await scheduleTimerCompleteNotification(totalSeconds);
     } else {
       setIsActive(false);
       targetEndTimeRef.current = null;
-      await cancelScheduledNotifications();
+      await Notifications.cancelAllScheduledNotificationsAsync();
     }
   };
 
   const resetTimer = async (): Promise<void> => {
     setIsActive(false);
     targetEndTimeRef.current = null;
-    await cancelScheduledNotifications();
+    await Notifications.cancelAllScheduledNotificationsAsync();
     switchMode(mode);
   };
 
   const handleModeChange = async (newMode: TimerMode) => {
     if (isActive) {
       setIsActive(false);
-      await cancelScheduledNotifications();
+      await Notifications.cancelAllScheduledNotificationsAsync();
     }
     switchMode(newMode);
   };
